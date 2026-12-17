@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       f7005_base:
-        description: "仅作为构建锚点（任意 64 位十六进制，默认 N19）。不是逐机锁定：同一镜像可用于所有 F7005"
-        required: false
+        description: "设备 U-Boot 指纹：flash 0x0..0x20000 的 SHA256（64 位十六进制）。填错镜像将被设备拒绝启动"
+        required: true
         type: string
-        default: 'becab8d8baae720bfd80600863f9272bf2431632aa5245935bc27df861539ae0'
+        default: ""
       release_tag:
         description: "可选：发布 Release 的标签名（留空则只上传 Artifacts，不发布 Release）"
         required: false
