@@ -1,0 +1,120 @@
+name: 云编译 bootweb (F7005MV3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      f7005_base:
+        description: "设备 U-Boot 指纹：flash 0x0..0x20000 的 SHA256（64 位十六进制）。填错镜像将被设备拒绝启动"
+        required: true
+        type: string
+        default: ""
+      release_tag:
+        description: "可选：发布 Release 的标签名（留空则只上传 Artifacts，不发布 Release）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    name: 编译 bootweb-f7005 uImage
+    runs-on: ubuntu-22.04
+    env:
+      F7005_BASE: ${{ inputs.f7005_base }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 校验设备指纹格式
+        run: |
+          if ! [[ "$F7005_BASE" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::f7005_base 必须是 64 位 SHA256 十六进制，当前值：'$F7005_BASE'"
+            exit 1
+          fi
+          echo "设备指纹: $F7005_BASE"
+
+      - name: 下载并校验 Zig 0.14.1
+        run: |
+          set -euo pipefail
+          mkdir -p bootweb/.build/toolchain
+          curl -fsSL --retry 3 -o /tmp/zig.tar.xz \
+            https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xf /tmp/zig.tar.xz -C bootweb/.build/toolchain
+          bootweb/.build/toolchain/zig-x86_64-linux-0.14.1/zig version
+
+      - name: 拉取并锁定 lwIP 2.2.0
+        run: |
+          set -euo pipefail
+          mkdir -p .deps/uboot-an758x
+          git -C .deps/uboot-an758x init -q
+          git -C .deps/uboot-an758x remote add origin https://github.com/pbs05/uboot-an758x.git
+          git -C .deps/uboot-an758x fetch -q --depth=1 origin 4b91e112c345b8a4ad4f954775f3f4955f2cafb2
+          git -C .deps/uboot-an758x checkout -q FETCH_HEAD
+          mkdir -p bootweb/.build/deps/lwip-2.2.0
+          cp -a .deps/uboot-an758x/lib/lwip/lwip/. bootweb/.build/deps/lwip-2.2.0/
+          test -f bootweb/.build/deps/lwip-2.2.0/src/include/lwip/init.h
+          echo "lwIP 源码就位"
+
+      - name: 离线验证 (verify.py)
+        working-directory: bootweb
+        run: PYTHONUTF8=1 python3 tools/verify.py
+
+      - name: 编译 F7005 刷入镜像（绑定设备指纹）
+        working-directory: bootweb
+        run: |
+          set -euo pipefail
+          python3 tools/build.py \
+            --vendor-ram --vendor-write \
+            --f7005-base "$F7005_BASE"
+          python3 tools/mk_f7005_img.py
+
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, zlib
+          p = Path('out/bootweb-f7005-ubi.img')
+          b = p.read_bytes()
+          assert b[:4] == bytes.fromhex('27051956'), '不是 legacy uImage'
+          assert len(b) <= 256 * 1024, '超过 0x4c0000 处 256 KiB 槽位'
+          print('bytes     =', len(b))
+          print('sha256    =', hashlib.sha256(b).hexdigest())
+          print('whole_crc = 0x%08X' % (zlib.crc32(b) & 0xffffffff))
+          PY
+
+      - name: 上传编译产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootweb-f7005
+          path: |
+            out/bootweb-f7005-ubi.img
+            bootweb/.build/bootweb-write.elf
+            bootweb/.build/offline-verification.json
+          if-no-files-found: error
+
+      - name: 发布 Release
+        if: env.RELEASE_TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: bootweb-f7005 ${{ inputs.release_tag }}
+          body: |
+            云编译产物（离线验证通过，硬件实机未验证，非刷机授权）。
+
+            - 设备指纹: ${{ inputs.f7005_base }}
+            - 刷入位置: others 尾部 0x4C0000（256 KiB）
+            - 加载地址: 0x93000000
+
+            刷机前确认设备指纹匹配；写坏需 TTL 救砖。
+          files: |
+            out/bootweb-f7005-ubi.img
+            bootweb/.build/offline-verification.json
